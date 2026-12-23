@@ -1,4 +1,4 @@
-import hashlib, hmac, logging, os, secrets, sqlite3, time, uuid
+import hashlib, hmac, logging, os, secrets, sqlite3, threading, time, uuid
 from contextlib import contextmanager
 
 PATH = os.getenv("DB_PATH", "panel.db")
@@ -18,8 +18,18 @@ CREATE TABLE IF NOT EXISTS topups(id TEXT PRIMARY KEY, user_id INTEGER NOT NULL 
  amount INTEGER NOT NULL, created REAL NOT NULL)
 """
 
+_INIT_LOCK = threading.Lock()
+_DB_READY = False
+
+
+def _ensure_parent_dir():
+    parent = os.path.dirname(os.path.abspath(PATH))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
 
 def connect():
+    _ensure_parent_dir()
     con = sqlite3.connect(PATH, timeout=15, isolation_level=None)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
@@ -28,6 +38,7 @@ def connect():
 
 @contextmanager
 def tx():
+    ensure_init()
     con = connect()
     try:
         con.execute("BEGIN IMMEDIATE")
@@ -38,6 +49,7 @@ def tx():
 
 
 def rows(sql, *args):
+    ensure_init()
     con = connect()
     try:
         return con.execute(sql, args).fetchall()
@@ -50,6 +62,7 @@ def one(sql, *args):
 
 
 def init():
+    global _DB_READY
     for attempt in range(20):  # several Gunicorn workers may start at once
         try:
             con = connect()
@@ -60,8 +73,11 @@ def init():
                 if cols and "user_id" not in cols:  # old shared-wallet schema
                     con.execute("ALTER TABLE orders RENAME TO orders_legacy")
                 for stmt in SCHEMA.split(";"):
-                    con.execute(stmt)
+                    stmt = stmt.strip()
+                    if stmt:
+                        con.execute(stmt)
                 con.execute("COMMIT")
+                _DB_READY = True
                 return
             finally:
                 con.close()
@@ -69,6 +85,14 @@ def init():
             if attempt == 19:
                 raise
             time.sleep(0.25)
+
+
+def ensure_init():
+    if _DB_READY:
+        return
+    with _INIT_LOCK:
+        if not _DB_READY:
+            init()
 
 
 def _secret():
