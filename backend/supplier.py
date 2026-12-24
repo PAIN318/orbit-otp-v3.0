@@ -10,6 +10,7 @@ import requests
 MOCK = os.getenv("MOCK_MODE", "true").lower() != "false"
 BASE = "https://api.smspool.net"
 TTL = int(os.getenv("PRICE_TTL", "60"))
+MAP_TTL = int(os.getenv("MAP_TTL", "3600"))
 MARKUP = float(os.getenv("MARKUP", "1.5"))
 # INR per 1 unit of SMSPool balance (USD). No default when live: never guess it.
 FX = 1.0 if MOCK else float(os.environ["SUPPLIER_TO_INR"])
@@ -17,18 +18,25 @@ FX = 1.0 if MOCK else float(os.environ["SUPPLIER_TO_INR"])
 CATALOG = json.loads((Path(__file__).parent / "data" / "countries.json").read_text("utf-8"))
 _BY_SLUG = {c["slug"]: c for c in CATALOG}
 APPS = {"telegram": 1.0, "gmail": 0.6, "youtube": 0.6, "whatsapp": 1.8, "discord": 0.4}
+
 _cache = {}
 _country_map = {}
+_country_map_exp = 0.0
+_service_map = {}
+_service_map_exp = 0.0
+_unmapped_logged = set()
 
-# SMSPool service IDs confirmed in your logs; Gmail/YouTube/Discord can be added once checked.
+# Confirmed numeric IDs + optional aliases; anything else falls back to /service/retrieve_all.
 SERVICE_ID = {
     "telegram": "987",
     "whatsapp": "1812",
 }
-SERVICE_FALLBACK = {
-    "gmail": "google",
-    "youtube": "google",
-    "discord": "discord",
+SERVICE_ALIASES = {
+    "gmail": ("google", "gmail"),
+    "youtube": ("youtube", "google"),
+    "discord": ("discord",),
+    "telegram": ("telegram",),
+    "whatsapp": ("whatsapp",),
 }
 
 
@@ -41,8 +49,9 @@ def _key():
 
 
 def _post(path, **data):
-    data["key"] = _key()
-    res = requests.post(BASE + path, data=data, timeout=15)
+    payload_in = {k: v for k, v in data.items() if v is not None}
+    payload_in["key"] = _key()
+    res = requests.post(BASE + path, data=payload_in, timeout=15)
     res.raise_for_status()
     payload = res.json()
     if isinstance(payload, dict) and payload.get("success") == 0:
@@ -51,26 +60,28 @@ def _post(path, **data):
 
 
 def _load_country_map():
-    if _country_map:
+    global _country_map, _country_map_exp
+    now = time.time()
+    if _country_map and _country_map_exp > now:
         return _country_map
     try:
-        res = requests.post(
-            f"{BASE}/country/retrieve_all",
-            data={"key": _key()},
-            timeout=15,
-        )
-        res.raise_for_status()
-        rows = res.json()
+        rows = _post("/country/retrieve_all")
         if isinstance(rows, list):
+            parsed = {}
             for row in rows:
-                cid = str(row.get("ID") or row.get("id") or "")
-                name = str(row.get("name") or "").strip().lower()
-                short = str(row.get("short_name") or "").strip().lower()
-                if cid and name:
-                    _country_map[name] = cid
-                if cid and short:
-                    _country_map[short] = cid
-    except (requests.RequestException, ValueError, TypeError, AttributeError):
+                if not isinstance(row, dict):
+                    continue
+                cid = str(row.get("ID") or row.get("id") or "").strip()
+                if not cid:
+                    continue
+                for field in ("name", "short_name", "code"):
+                    val = str(row.get(field) or "").strip().lower()
+                    if val:
+                        parsed[val] = cid
+            if parsed:
+                _country_map = parsed
+                _country_map_exp = now + MAP_TTL
+    except (requests.RequestException, ValueError, RuntimeError, TypeError):
         pass
     return _country_map
 
@@ -84,6 +95,41 @@ def _country_id(country):
         or cmap.get(str(country.get("slug", "")).strip().lower())
         or str(country.get("id") or country["slug"])
     )
+
+
+def _load_service_map():
+    global _service_map, _service_map_exp
+    now = time.time()
+    if _service_map and _service_map_exp > now:
+        return _service_map
+    try:
+        rows = _post("/service/retrieve_all")
+        if isinstance(rows, list):
+            parsed = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                sid = str(row.get("ID") or row.get("id") or "").strip()
+                name = str(row.get("name") or "").strip().lower()
+                if sid and name:
+                    parsed[name] = sid
+            if parsed:
+                _service_map = parsed
+                _service_map_exp = now + MAP_TTL
+    except (requests.RequestException, ValueError, RuntimeError, TypeError):
+        pass
+    return _service_map
+
+
+def _service_id(app):
+    if app in SERVICE_ID and SERVICE_ID[app]:
+        return str(SERVICE_ID[app])
+    smap = _load_service_map()
+    for alias in SERVICE_ALIASES.get(app, (app,)):
+        sid = smap.get(alias.lower())
+        if sid:
+            return sid
+    return None
 
 
 def _best_offer(data):
@@ -116,7 +162,13 @@ def _prices(country):
     cid = _country_id(country)
     out = {}
     for app in APPS:
-        svc = SERVICE_ID.get(app) or SERVICE_FALLBACK.get(app, app)
+        svc = _service_id(app)
+        if not svc:
+            key = (slug, app)
+            if key not in _unmapped_logged:
+                _unmapped_logged.add(key)
+                print("SMSPOOL_SERVICE_UNMAPPED", slug, app, cid, flush=True)
+            continue
         try:
             data = _post("/request/pricing", country=cid, service=svc)
             offer = _best_offer(data)
@@ -151,22 +203,27 @@ def quote(country):
     return quotes
 
 
-def buy(slug, app, max_cost):
+def buy(slug, app, max_cost, pool=None):
     if MOCK:
         return {"ref": "mock", "phone": f"{find(slug)['dial_code']} 00000 {random.randrange(10**5):05d}"}
     country = find(slug) or {"slug": slug}
-    svc = SERVICE_ID.get(app) or SERVICE_FALLBACK.get(app, app)
-    data = _post(
-        "/purchase/sms",
-        country=_country_id(country),
-        service=svc,
-        pricing_option=0,
-        max_price=max_cost,
-    )
+    svc = _service_id(app) or app
+    params = {
+        "country": _country_id(country),
+        "service": svc,
+        "pricing_option": 0,
+    }
+    if max_cost is not None:
+        params["max_price"] = max_cost
+    if pool is not None:
+        params["pool"] = pool
+    data = _post("/purchase/sms", **params)
     if isinstance(data, list):
         data = data[0] if data and isinstance(data[0], dict) else {}
-    ref = str(data.get("order_id") or data.get("id"))
+    ref = str(data.get("order_id") or data.get("id") or "")
     phone = str(data.get("phonenumber") or data.get("phone") or "")
+    if not ref:
+        raise RuntimeError("SMSPool purchase returned no order_id")
     return {"ref": ref, "phone": phone}
 
 
@@ -176,12 +233,14 @@ def check(ref, age):
     data = _post("/sms/check", orderid=ref)
     if isinstance(data, list):
         data = data[0] if data and isinstance(data[0], dict) else {}
+    if not isinstance(data, dict):
+        return "PENDING", None
     sms = data.get("sms")
     if sms:
         return "RECEIVED", str(sms)
     status = data.get("status")
     if status == 3:
-        return "RECEIVED", str(sms or "")
+        return "RECEIVED", ""
     if status in (5, 6):
         return "EXPIRED", None
     return "PENDING", None
