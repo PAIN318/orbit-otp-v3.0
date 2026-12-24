@@ -18,6 +18,7 @@ CATALOG = json.loads((Path(__file__).parent / "data" / "countries.json").read_te
 _BY_SLUG = {c["slug"]: c for c in CATALOG}
 APPS = {"telegram": 1.0, "gmail": 0.6, "youtube": 0.6, "whatsapp": 1.8, "discord": 0.4}
 _cache = {}
+_country_map = {}
 SERVICE = {"gmail": "google", "youtube": "google"}
 
 
@@ -39,8 +40,40 @@ def _post(path, **data):
     return payload
 
 
+def _load_country_map():
+    if _country_map:
+        return _country_map
+    try:
+        res = requests.get(
+            f"{BASE}/country/retrieve_all",
+            headers={"Authorization": f"Bearer {_key()}"},
+            timeout=15,
+        )
+        res.raise_for_status()
+        rows = res.json()
+        if isinstance(rows, list):
+            for row in rows:
+                cid = str(row.get("ID") or row.get("id") or "")
+                name = str(row.get("name") or "").strip().lower()
+                short = str(row.get("short_name") or "").strip().lower()
+                if cid and name:
+                    _country_map[name] = cid
+                if cid and short:
+                    _country_map[short] = cid
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        pass
+    return _country_map
+
+
 def _country_id(country):
-    return str(country.get("smspool_id") or country.get("id") or country["slug"])
+    if country.get("smspool_id"):
+        return str(country["smspool_id"])
+    cmap = _load_country_map()
+    return (
+        cmap.get(str(country.get("name", "")).strip().lower())
+        or cmap.get(str(country.get("slug", "")).strip().lower())
+        or str(country.get("id") or country["slug"])
+    )
 
 
 def _prices(country):
