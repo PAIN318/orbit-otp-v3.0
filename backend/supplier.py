@@ -54,6 +54,10 @@ def _prices(country):
         svc = SERVICE.get(app, app)
         try:
             data = _post("/request/pricing", country=cid, service=svc)
+            if isinstance(data, list):
+                data = data[0] if data and isinstance(data[0], dict) else {}
+            if not isinstance(data, dict):
+                continue
             cost = float(data.get("price") or data.get("cost") or 0)
             stock = int(data.get("stock") or data.get("count") or 0)
             rate = data.get("success_rate")
@@ -98,6 +102,8 @@ def buy(slug, app, max_cost):
         pricing_option=0,
         max_price=max_cost,
     )
+    if isinstance(data, list):
+        data = data[0] if data and isinstance(data[0], dict) else {}
     ref = str(data.get("order_id") or data.get("id"))
     phone = str(data.get("phonenumber") or data.get("phone") or "")
     return {"ref": ref, "phone": phone}
@@ -107,6 +113,8 @@ def check(ref, age):
     if MOCK:
         return ("RECEIVED", "739412") if age > 6 else ("PENDING", None)
     data = _post("/sms/check", orderid=ref)
+    if isinstance(data, list):
+        data = data[0] if data and isinstance(data[0], dict) else {}
     sms = data.get("sms")
     if sms:
         return "RECEIVED", str(sms)
