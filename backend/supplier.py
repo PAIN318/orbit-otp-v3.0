@@ -10,7 +10,7 @@ import requests
 MOCK = os.getenv("MOCK_MODE", "true").lower() != "false"
 BASE = "https://api.smspool.net"
 TTL = int(os.getenv("PRICE_TTL", "60"))
-MARKUP = float(os.getenv("MARKUP", "1.3"))
+MARKUP = float(os.getenv("MARKUP", "1.5"))
 # INR per 1 unit of SMSPool balance (USD). No default when live: never guess it.
 FX = 1.0 if MOCK else float(os.environ["SUPPLIER_TO_INR"])
 
