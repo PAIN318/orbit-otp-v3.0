@@ -17,12 +17,17 @@ export type History = {
 
 export const setToken = (t: string) => t ? localStorage.setItem('token', t) : localStorage.removeItem('token')
 
-async function call<T>(path: string, body?: object, method = body ? 'POST' : 'GET'): Promise<T> {
+async function call<T>(
+  path: string,
+  body?: object,
+  method = body ? 'POST' : 'GET',
+  cache: RequestCache = 'default',
+): Promise<T> {
   const token = localStorage.getItem('token')
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (token) headers.Authorization = `Bearer ${token}`
   const res = await fetch(`${BASE}/api${path}`, {
-    method, headers, credentials: 'include', body: body && JSON.stringify(body),
+    method, headers, credentials: 'include', cache, body: body && JSON.stringify(body),
   }).catch(() => { throw new Error('Cannot reach the server. Try again.') })
   const data = await res.json().catch(() => ({}))
   if (res.status === 401 && token && !path.startsWith('/auth')) {
@@ -42,8 +47,8 @@ export const api = {
   topup: (amount: number) => call<{ order_id: string; amount: number }>('/wallet/razorpay/order', { amount }),
   verify: (payment: object) => call<{ credited: boolean; user: User }>('/wallet/razorpay/verify', payment),
   catalog: () => call<{ countries: Country[]; mock: boolean }>('/catalog'),
-  quote: (slug: string) => call<Quotes>(`/quote/${slug}`),
+  quote: (slug: string) => call<Quotes>(`/quote/${slug}`, undefined, 'GET', 'no-store'),
   buy: (country: string, app: string, price: number) => call<Order>('/buy', { country, app, price }),
-  status: (id: string) => call<Order>(`/status/${id}`),
+  status: (id: string) => call<Order>(`/status/${id}`, undefined, 'GET', 'no-store'),
   cancel: (id: string) => call<Order>(`/cancel/${id}`, undefined, 'POST'),
 }
