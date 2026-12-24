@@ -59,14 +59,17 @@ export default function App() {
     if (phase !== 'galaxy' || !country) return
     if (!user) return setPanel('auth')
     if (user.balance_inr < price) return setPanel('topup')
+    const activeSlug = country.slug
     setPicked(app); setOrigins(others); setOrder(null); setNote('')
     setPhase(still ? 'order' : 'shatter')
     try {
-      const o = await api.buy(country.slug, app, price)
+      const o = await api.buy(activeSlug, app, price)
       setOrder(o); setBalance(o.balance)
     } catch (e) {
       setNote((e as Error).message); setPicked(''); setPhase('galaxy')
-      api.quote(country.slug).then(setQuotes).catch(() => {})
+      api.quote(activeSlug)
+        .then((q) => setCountry((cur) => (cur?.slug === activeSlug ? (setQuotes(q), cur) : cur)))
+        .catch(() => {})
     }
   }
 
@@ -74,7 +77,7 @@ export default function App() {
 
   return (
     <main>
-      <span className="tele">Orbit OTP</span>
+      <span className="tele">Orbit OTP · {mock ? 'MOCK' : 'LIVE'}</span>
       <Account user={user} panel={panel} setPanel={setPanel} onUser={setUser} />
       <ScrollIntro still={still} />
       <section className="stage" aria-label="Choose a country">
