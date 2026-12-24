@@ -19,7 +19,17 @@ _BY_SLUG = {c["slug"]: c for c in CATALOG}
 APPS = {"telegram": 1.0, "gmail": 0.6, "youtube": 0.6, "whatsapp": 1.8, "discord": 0.4}
 _cache = {}
 _country_map = {}
-SERVICE = {"gmail": "google", "youtube": "google"}
+
+# SMSPool service IDs confirmed in your logs; Gmail/YouTube/Discord can be added once checked.
+SERVICE_ID = {
+    "telegram": "987",
+    "whatsapp": "1812",
+}
+SERVICE_FALLBACK = {
+    "gmail": "google",
+    "youtube": "google",
+    "discord": "discord",
+}
 
 
 def find(slug):
@@ -76,6 +86,28 @@ def _country_id(country):
     )
 
 
+def _best_offer(data):
+    rows = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+    best = None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            cost = float(row.get("price") or row.get("cost") or 0)
+        except (ValueError, TypeError):
+            continue
+        if cost <= 0:
+            continue
+        if best is None or cost < best["cost"]:
+            best = {
+                "cost": cost,
+                "pool": row.get("pool"),
+                "service_id": row.get("service"),
+                "rate": row.get("success_rate"),
+            }
+    return best
+
+
 def _prices(country):
     slug = country["slug"]
     hit = _cache.get(slug)
@@ -84,21 +116,14 @@ def _prices(country):
     cid = _country_id(country)
     out = {}
     for app in APPS:
-        svc = SERVICE.get(app, app)
+        svc = SERVICE_ID.get(app) or SERVICE_FALLBACK.get(app, app)
         try:
             data = _post("/request/pricing", country=cid, service=svc)
-            print("SMSPOOL_PRICE", slug, svc, cid, data, flush=True)
-            if isinstance(data, list):
-                data = data[0] if data and isinstance(data[0], dict) else {}
-            if not isinstance(data, dict):
-                continue
-            cost = float(data.get("price") or data.get("cost") or 0)
-            stock = int(data.get("stock") or data.get("count") or 0)
-            rate = data.get("success_rate")
-            if cost > 0 and stock > 0:
-                out[svc] = {"cost": cost, "count": stock, "rate": rate}
+            offer = _best_offer(data)
+            if offer:
+                out[app] = offer
         except Exception as exc:
-            print("SMSPOOL_PRICE_ERR", slug, svc, cid, repr(exc), flush=True)
+            print("SMSPOOL_PRICE_ERR", slug, app, svc, cid, repr(exc), flush=True)
             continue
     _cache[slug] = (time.time() + TTL, out)
     return out
@@ -108,19 +133,19 @@ def quote(country):
     live = {} if MOCK else _prices(country)
     quotes = {}
     for app, factor in APPS.items():
-        svc = SERVICE.get(app, app)
         entry = {
             "price": round(country["mock_price_inr"] * factor),
             "in_stock": MOCK,
             "success_rate": country["success_rate"] if MOCK else None,
         }
-        offer = live.get(svc)
+        offer = live.get(app)
         if offer:
             entry = {
                 "price": math.ceil(offer["cost"] * FX * MARKUP),
                 "in_stock": True,
                 "success_rate": offer.get("rate"),
                 "cost": offer["cost"],
+                "pool": offer.get("pool"),
             }
         quotes[app] = entry
     return quotes
@@ -130,10 +155,11 @@ def buy(slug, app, max_cost):
     if MOCK:
         return {"ref": "mock", "phone": f"{find(slug)['dial_code']} 00000 {random.randrange(10**5):05d}"}
     country = find(slug) or {"slug": slug}
+    svc = SERVICE_ID.get(app) or SERVICE_FALLBACK.get(app, app)
     data = _post(
         "/purchase/sms",
         country=_country_id(country),
-        service=SERVICE.get(app, app),
+        service=svc,
         pricing_option=0,
         max_price=max_cost,
     )
