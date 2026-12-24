@@ -135,8 +135,11 @@ def quote(slug):
     country = supplier.find(slug)
     if not country:
         return {"error": "Unknown country"}, 404
-    return {a: {k: v for k, v in q.items() if k != "cost"}
-            for a, q in supplier.quote(country).items()}
+    payload = {a: {k: v for k, v in q.items() if k != "cost"}
+               for a, q in supplier.quote(country).items()}
+    res = jsonify(payload)
+    res.headers["Cache-Control"] = "no-store"
+    return res
 
 
 def view(oid):
@@ -165,7 +168,8 @@ def buy():
     if not oid:
         return {"error": "Insufficient balance"}, 402
     try:
-        n = supplier.buy(country["slug"], app, q.get("cost"))
+        max_cost = q.get("cost")
+        n = supplier.buy(country["slug"], app, max_cost)
         ref, phone = n["ref"], n["phone"]
     except Exception:
         store.refund_order(oid, "FAILED", ("CREATING",))
