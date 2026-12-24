@@ -44,9 +44,9 @@ def _load_country_map():
     if _country_map:
         return _country_map
     try:
-        res = requests.get(
+        res = requests.post(
             f"{BASE}/country/retrieve_all",
-            headers={"Authorization": f"Bearer {_key()}"},
+            data={"key": _key()},
             timeout=15,
         )
         res.raise_for_status()
@@ -87,6 +87,7 @@ def _prices(country):
         svc = SERVICE.get(app, app)
         try:
             data = _post("/request/pricing", country=cid, service=svc)
+            print("SMSPOOL_PRICE", slug, svc, cid, data, flush=True)
             if isinstance(data, list):
                 data = data[0] if data and isinstance(data[0], dict) else {}
             if not isinstance(data, dict):
@@ -96,7 +97,8 @@ def _prices(country):
             rate = data.get("success_rate")
             if cost > 0 and stock > 0:
                 out[svc] = {"cost": cost, "count": stock, "rate": rate}
-        except (requests.RequestException, ValueError, RuntimeError, TypeError):
+        except Exception as exc:
+            print("SMSPOOL_PRICE_ERR", slug, svc, cid, repr(exc), flush=True)
             continue
     _cache[slug] = (time.time() + TTL, out)
     return out
