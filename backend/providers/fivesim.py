@@ -1,10 +1,21 @@
 """5SIM adapter. Enable with PROVIDER_FIVESIM_TYPE=backend.providers.fivesim:FiveSim"""
 import logging
+from concurrent.futures import ThreadPoolExecutor
 import requests
 from .base import BaseProvider
 
 log = logging.getLogger(__name__)
-PRODUCTS = {"gmail": "google", "youtube": "google"}  # 5SIM product names
+# Orbit app -> 5SIM product name
+PRODUCTS = {"telegram": "telegram", "whatsapp": "whatsapp", "discord": "discord",
+            "gmail": "google", "youtube": "google"}
+
+
+def _slug(value):
+    return str(value).strip().lower()
+
+
+def _product(app):
+    return PRODUCTS.get(_slug(app), _slug(app))
 
 
 class FiveSim(BaseProvider):
@@ -21,23 +32,53 @@ class FiveSim(BaseProvider):
         res.raise_for_status()
         return res.json()  # plain-text errors such as "no free phones" raise here
 
+    def _operators(self, country, product):
+        """{operator: {cost, count, rate}}, or None if the request failed. Always logs why it is empty."""
+        try:
+            res = requests.get(self.base_url + "/guest/prices", headers={"Accept": "application/json"},
+                               params={"country": country, "product": product}, timeout=6)
+            if res.status_code != 200:
+                log.warning("FIVESIM_QUOTE_HTTP country=%s product=%s status=%s body=%r",
+                            country, product, res.status_code, res.text[:200])
+                return None
+            data = res.json()
+        except (requests.RequestException, ValueError) as e:
+            log.warning("FIVESIM_QUOTE_ERROR country=%s product=%s error=%s detail=%.200s",
+                        country, product, type(e).__name__, e)
+            return None
+        # accept either nesting order: country -> product or product -> country
+        for first, second in ((country, product), (product, country)):
+            found = data.get(first) if isinstance(data, dict) else None
+            found = found.get(second) if isinstance(found, dict) else None
+            if found:
+                return found
+        log.warning("FIVESIM_QUOTE_EMPTY country=%s product=%s body=%r", country, product, res.text[:200])
+        return {}
+
     def quote(self, country):
-        slug = country["slug"]
-        products = self._get("/guest/prices", auth=False, country=slug).get(slug, {})
+        slug = _slug(country["slug"])
+        products = sorted({_product(app) for app in self.apps})
+        with ThreadPoolExecutor(len(products)) as pool:
+            found = dict(zip(products, pool.map(lambda p: self._operators(slug, p), products)))
+        if all(v is None for v in found.values()):
+            raise RuntimeError("5SIM unreachable")  # base class then retries after 10s
         out = {}
         for app in self.apps:
-            live = [o for o in products.get(PRODUCTS.get(app, app), {}).values()
-                    if o.get("count", 0) > 0 and o.get("cost", 0) > 0]
+            operators = found[_product(app)] or {}
+            live = [o for o in operators.values()
+                    if isinstance(o, dict) and o.get("count", 0) > 0 and o.get("cost", 0) > 0]
             if live:
                 best = min(live, key=lambda o: o["cost"])
                 out[app] = {"cost": float(best["cost"]), "rate": best.get("rate")}
+            elif operators:
+                log.warning("FIVESIM_NO_STOCK country=%s product=%s", slug, _product(app))
         return out
 
     def buy(self, country, app, max_cost):
         if not max_cost or max_cost <= 0:
             raise RuntimeError("Uncapped purchase refused")
         # 5SIM applies maxPrice only with the "any" operator
-        order = self._get(f"/user/buy/activation/{country['slug']}/any/{PRODUCTS.get(app, app)}",
+        order = self._get(f"/user/buy/activation/{_slug(country['slug'])}/any/{_product(app)}",
                           maxPrice=max_cost)
         ref = str(order["id"])
         if float(order["price"]) > max_cost + 1e-9:
@@ -59,4 +100,11 @@ class FiveSim(BaseProvider):
             raise RuntimeError("Cancel refused")
 
     def health(self):
-        return float(self._get("/user/profile")["balance"]) > 0
+        try:
+            balance = float(self._get("/user/profile")["balance"])
+        except Exception as e:
+            log.warning("FIVESIM_HEALTH error=%s detail=%.200s", type(e).__name__, e)
+            return False
+        if balance <= 0:
+            log.warning("FIVESIM_HEALTH balance=0: quotes work, purchases will fail")
+        return balance > 0
